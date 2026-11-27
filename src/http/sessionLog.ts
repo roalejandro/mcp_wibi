@@ -2,8 +2,12 @@
 export function logSessionEvent(
   sessionId: string | undefined,
   event: string,
-  result: string
+  result: string,
+  extra?: Record<string, string | number>
 ): void {
   const label = sessionId ? sessionId.slice(0, 8) : "none";
-  console.error(`[wibi-mcp-gateway] session=${label} event=${event} result=${result}`);
+  const fields = extra
+    ? " " + Object.entries(extra).map(([key, value]) => `${key}=${value}`).join(" ")
+    : "";
+  console.error(`[wibi-mcp-gateway] session=${label} event=${event} result=${result}${fields}`);
 }

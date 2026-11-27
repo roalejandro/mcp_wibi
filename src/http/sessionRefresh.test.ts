@@ -19,7 +19,10 @@ function session(overrides: Partial<WibiSession> = {}): WibiSession {
   };
 }
 
-function memoryStore(): SessionRefreshStore & { sessions: Map<string, WibiSession> } {
+function memoryStore(): SessionRefreshStore & {
+  sessions: Map<string, WibiSession>;
+  savePendingRefresh?: SessionRefreshStore["savePendingRefresh"];
+} {
   const sessions = new Map<string, WibiSession>();
   return {
     sessions,
@@ -136,6 +139,84 @@ describe("WibiSessionCoordinator", () => {
 
     await assert.rejects(() => coordinator.refresh(sessionId), /contactar WIBI/);
     assert.equal(store.sessions.get(sessionId)?.refreshToken, "R0");
+  });
+
+  it("un 429 no invalida la sesión", async () => {
+    const store = memoryStore();
+    const sessionId = randomUUID();
+    store.sessions.set(sessionId, session());
+    const coordinator = new WibiSessionCoordinator(store, async () => ({
+      kind: "error",
+      message: "Too Many Attempts.",
+      errorCode: "rate_limited",
+      transient: true,
+    }));
+
+    await assert.rejects(() => coordinator.refresh(sessionId), /Too Many Attempts/);
+    assert.equal(store.sessions.get(sessionId)?.refreshToken, "R0");
+  });
+
+  it("un conflicto de generación no invalida y usa la sesión más nueva", async () => {
+    const store = memoryStore();
+    const sessionId = randomUUID();
+    store.sessions.set(sessionId, session({ refreshToken: "R0", tokenGeneration: 2 }));
+    const coordinator = new WibiSessionCoordinator(store, async () => {
+      await store.updateSession(sessionId, session({
+        refreshToken: "R9",
+        wibiToken: "jwt-nueva",
+        tokenExpiryMs: Date.now() + 600_000,
+        tokenGeneration: 4,
+      }));
+      return {
+        kind: "error",
+        message: "La rotación fue superada.",
+        errorCode: "refresh_conflict",
+      };
+    });
+
+    const refreshed = await coordinator.refresh(sessionId);
+    assert.equal(refreshed.refreshToken, "R9");
+    assert.equal(store.sessions.get(sessionId)?.refreshToken, "R9");
+  });
+
+  it("si no puede guardar la operación pendiente, no llama a WIBI", async () => {
+    const store = memoryStore();
+    const sessionId = randomUUID();
+    store.sessions.set(sessionId, session());
+    store.savePendingRefresh = async () => {
+      throw new Error("redis");
+    };
+    let calls = 0;
+    const coordinator = new WibiSessionCoordinator(store, async () => {
+      calls += 1;
+      return { kind: "ok", session: session({ refreshToken: "R1" }) };
+    });
+
+    await assert.rejects(() => coordinator.refresh(sessionId), /operación de refresh/);
+    assert.equal(calls, 0);
+    assert.equal(store.sessions.get(sessionId)?.refreshToken, "R0");
+  });
+
+  it("confirma la persistencia después de guardar la sesión", async () => {
+    const store = memoryStore();
+    const sessionId = randomUUID();
+    store.sessions.set(sessionId, session());
+    const confirmed: string[] = [];
+    const coordinator = new WibiSessionCoordinator(
+      store,
+      async () => ({
+        kind: "ok",
+        session: session({ refreshToken: "R1", wibiToken: "jwt-2", tokenExpiryMs: Date.now() + 600_000, tokenGeneration: 2 }),
+      }),
+      async (oldToken) => {
+        confirmed.push(oldToken);
+        return true;
+      }
+    );
+
+    const refreshed = await coordinator.refresh(sessionId);
+    assert.equal(refreshed.refreshToken, "R1");
+    assert.deepEqual(confirmed, ["R0"]);
   });
 
   it("errorResult no convierte la sesión muerta en un resultado de tool", () => {

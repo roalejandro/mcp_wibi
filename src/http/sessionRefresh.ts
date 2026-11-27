@@ -1,5 +1,6 @@
 import type { SignInResult, WibiSession } from "../wibiAuth.js";
-import { isInvalidRefreshMessage, WibiSessionExpiredError } from "../sessionErrors.js";
+import { refreshRequestId } from "../wibiAuth.js";
+import { isDefinitiveRefresh, WibiSessionExpiredError } from "../sessionErrors.js";
 import { logSessionEvent } from "./sessionLog.js";
 
 const REFRESH_SKEW_MS = 60_000;
@@ -8,6 +9,12 @@ export interface SessionRefreshStore {
   getSession(sessionId: string): Promise<WibiSession | undefined>;
   updateSession(sessionId: string, session: WibiSession): Promise<void>;
   revokeSession(sessionId: string): Promise<void>;
+  /** Si falla, no se llama a la API: no hay una rotación que después no se pueda recuperar. */
+  savePendingRefresh?(
+    sessionId: string,
+    operationId: string,
+    generation: number
+  ): Promise<void>;
 }
 
 /**
@@ -19,7 +26,8 @@ export class WibiSessionCoordinator {
 
   constructor(
     private readonly store: SessionRefreshStore,
-    private readonly refreshWithWibi: (refreshToken: string) => Promise<SignInResult>
+    private readonly refreshWithWibi: (refreshToken: string) => Promise<SignInResult>,
+    private readonly confirmPersisted?: (refreshToken: string) => Promise<boolean>
   ) {}
 
   refresh(sessionId: string): Promise<WibiSession> {
@@ -47,9 +55,20 @@ export class WibiSessionCoordinator {
       return initial;
     }
 
+    await this.rememberPending(sessionId, initial);
+
     const first = await this.tryRefresh(sessionId, initial);
     if (first.ok) return first.session;
-    if (!first.invalid) throw new Error(first.message);
+    if (!first.invalid) {
+      if (first.conflict) {
+        const latest = await this.store.getSession(sessionId);
+        if (latest?.refreshToken && latest.refreshToken !== initial.refreshToken && isFresh(latest)) {
+          logSessionEvent(sessionId, "retry", "already-fresh");
+          return latest;
+        }
+      }
+      throw new Error(first.message);
+    }
 
     const latest = await this.store.getSession(sessionId);
     if (latest?.refreshToken && latest.refreshToken !== initial.refreshToken) {
@@ -72,22 +91,59 @@ export class WibiSessionCoordinator {
     current: WibiSession
   ): Promise<
     | { ok: true; session: WibiSession }
-    | { ok: false; invalid: boolean; message: string }
+    | { ok: false; invalid: boolean; conflict: boolean; message: string }
   > {
     const result = await this.refreshWithWibi(current.refreshToken);
     if (result.kind !== "ok") {
       const message = result.kind === "error"
         ? result.message
         : "No se pudo renovar la sesión WIBI.";
-      const invalid = result.kind === "error" && isInvalidRefreshMessage(message);
-      logSessionEvent(sessionId, "rotate", invalid ? "rejected" : "transient");
-      return { ok: false, invalid, message };
+      const code = result.kind === "error" ? result.errorCode : undefined;
+      const invalid = result.kind === "error" && isDefinitiveRefresh({
+        message,
+        errorCode: result.errorCode,
+        definitive: result.definitive,
+        transient: result.transient,
+      });
+      const outcome = invalid ? "rejected" : code === "refresh_conflict" ? "conflict" : "transient";
+      logSessionEvent(sessionId, "rotate", outcome, {
+        code: code ?? "none",
+        generation: current.tokenGeneration ?? 0,
+      });
+      return { ok: false, invalid, conflict: code === "refresh_conflict", message };
     }
 
     const merged = mergeRefreshedSession(current, result.session);
+    if (merged.tokenGeneration === undefined) {
+      merged.tokenGeneration = (current.tokenGeneration ?? 0) + 1;
+    }
     await this.store.updateSession(sessionId, merged);
-    logSessionEvent(sessionId, "rotate", "ok");
+    logSessionEvent(sessionId, "rotate", "ok", {
+      generation: merged.tokenGeneration ?? 0,
+    });
+    if (this.confirmPersisted) {
+      const confirmed = await this.confirmPersisted(current.refreshToken);
+      logSessionEvent(sessionId, "confirm", confirmed ? "ok" : "transient");
+    }
     return { ok: true, session: merged };
+  }
+
+  private async rememberPending(sessionId: string, current: WibiSession): Promise<void> {
+    if (!this.store.savePendingRefresh) return;
+    try {
+      await this.store.savePendingRefresh(
+        sessionId,
+        refreshRequestId(current.refreshToken),
+        current.tokenGeneration ?? 0
+      );
+      logSessionEvent(sessionId, "pending", "ok", {
+        generation: current.tokenGeneration ?? 0,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "persistencia";
+      logSessionEvent(sessionId, "pending", "failed");
+      throw new Error(`No se pudo guardar la operación de refresh (${message}).`);
+    }
   }
 
   private async invalidate(sessionId: string): Promise<void> {

@@ -69,6 +69,8 @@ export interface WibiSession {
   permisos?: Record<string, string[]>;
   /** Filtro de comercio opcional elegido por el admin. */
   preferredIdComercio?: number;
+  /** Generación de la rotación WIBI. Una escritura vieja no pisa una más nueva. */
+  tokenGeneration?: number;
 }
 
 export type SignInResult =
@@ -80,11 +82,23 @@ export type SignInResult =
       campanias: CampaniaInfo[];
       actor?: ActorInfo;
     }
-  | { kind: "error"; message: string };
+  | {
+      kind: "error";
+      message: string;
+      errorCode?: string;
+      definitive?: boolean;
+      transient?: boolean;
+    };
 
 export type ApiResult<T> =
   | { kind: "ok"; data: T }
-  | { kind: "error"; message: string; transient?: boolean };
+  | {
+      kind: "error";
+      message: string;
+      transient?: boolean;
+      errorCode?: string;
+      definitive?: boolean;
+    };
 
 export class WibiAuthService {
   constructor(private readonly conn: ConnectionConfig) {}
@@ -161,16 +175,21 @@ export class WibiAuthService {
     };
     let result = await this.requestJson("/onzecrm/v2/auth/refresh", body);
     for (let i = 0; i < delaysMs.length && result.kind === "error" && result.transient; i++) {
-      if (/MCP_REFRESH_CACHE_DRIVER/.test(result.message)) {
-        // API sin store durable para el modo idempotente: volver al refresh simple.
-        delete body.request_id;
-        result = await this.requestJson("/onzecrm/v2/auth/refresh", body);
-        break;
-      }
       await new Promise((resolve) => setTimeout(resolve, delaysMs[i]));
       result = await this.requestJson("/onzecrm/v2/auth/refresh", body);
     }
     return this.parseAuthResponse(result);
+  }
+
+  /**
+   * Avisa a la API que el par nuevo ya quedó guardado. Un fallo no invalida la sesión.
+   */
+  async confirmRefresh(refreshToken: string): Promise<boolean> {
+    const result = await this.requestJson("/onzecrm/v2/auth/refresh/confirm", {
+      refresh_token: refreshToken,
+      request_id: refreshRequestId(refreshToken),
+    });
+    return result.kind === "ok";
   }
 
   async revoke(refreshToken: string): Promise<void> {
@@ -277,7 +296,13 @@ export class WibiAuthService {
     result: ApiResult<Record<string, any>>
   ): SignInResult {
     if (result.kind === "error") {
-      return { kind: "error", message: result.message };
+      return {
+        kind: "error",
+        message: result.message,
+        errorCode: result.errorCode,
+        definitive: result.definitive,
+        transient: result.transient,
+      };
     }
 
     const payload = result.data;
@@ -351,6 +376,7 @@ export class WibiAuthService {
           payload?.preferred_comercio,
           comercio
         ),
+        tokenGeneration: this.mapGeneration(payload?.token_generation),
       },
     };
   }
@@ -366,6 +392,11 @@ export class WibiAuthService {
     if (typeof preferred === "number" && preferred > 0) return preferred;
     const fromComercio = Number(comercio?.idComercio ?? 0);
     return fromComercio > 0 ? fromComercio : undefined;
+  }
+
+  private mapGeneration(raw: unknown): number | undefined {
+    const generation = Number(raw ?? 0);
+    return Number.isFinite(generation) && generation > 0 ? generation : undefined;
   }
 
   private mapCampanias(raw: unknown): CampaniaInfo[] {
@@ -444,7 +475,20 @@ export class WibiAuthService {
     if (!response.ok || data?.success === false) {
       const message =
         data?.error || data?.message || "Credenciales inválidas o sin acceso.";
-      return { kind: "error", message: String(message), transient: response.status >= 500 };
+      const errorCode = typeof data?.error_code === "string" ? data.error_code : undefined;
+      const transient =
+        response.status === 429 ||
+        response.status >= 500 ||
+        errorCode === "refresh_unavailable" ||
+        errorCode === "rate_limited";
+      const definitive = errorCode === "refresh_rejected";
+      return {
+        kind: "error",
+        message: String(message),
+        transient,
+        errorCode,
+        definitive,
+      };
     }
 
     return { kind: "ok", data: data?.data ?? data ?? {} };

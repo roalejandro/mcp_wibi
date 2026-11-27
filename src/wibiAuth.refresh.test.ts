@@ -58,18 +58,21 @@ describe("WibiAuthService.refresh", () => {
     assert.equal(llamadas.length, 1);
   });
 
-  it("si la API no tiene store durable, cae al refresh sin request_id", async () => {
+  it("si la API no tiene store durable, no cae al refresh sin request_id", async () => {
     const llamadas: Llamada[] = [];
     mockFetch(
       [
-        () => new Response(JSON.stringify({ success: false, error: "MCP_REFRESH_CACHE_DRIVER debe ser redis en producción." }), { status: 503 }),
-        ok,
+        () => new Response(JSON.stringify({
+          success: false,
+          error: "MCP_REFRESH_CACHE_DRIVER debe ser redis en producción.",
+          error_code: "refresh_unavailable",
+        }), { status: 503 }),
       ],
       llamadas
     );
-    const res = await svc().refresh("ref-1", [0, 0]);
-    assert.notEqual(res.kind, "error");
-    assert.equal(llamadas.length, 2);
-    assert.equal(llamadas[1].body.request_id, undefined);
+    const res = await svc().refresh("ref-1", []);
+    assert.equal(res.kind, "error");
+    assert.equal(llamadas.length, 1);
+    assert.equal(llamadas[0].body.request_id, refreshRequestId("ref-1"));
   });
 });

@@ -152,8 +152,10 @@ export async function startHttpServer(
   const provider = new WibiOAuthProvider(config.accessTokenTtl, oauthStore);
   const auth = new WibiAuthService(conn);
   const sessionSignals = new AsyncLocalStorage<{ expired: boolean }>();
-  const sessionRefresh = new WibiSessionCoordinator(provider, (refreshToken) =>
-    auth.refresh(refreshToken)
+  const sessionRefresh = new WibiSessionCoordinator(
+    provider,
+    (refreshToken) => auth.refresh(refreshToken),
+    (refreshToken) => auth.confirmRefresh(refreshToken)
   );
   const issuerUrl = new URL(config.publicUrl);
   const resourceMetadataUrl = getOAuthProtectedResourceMetadataUrl(new URL(config.publicUrl));
@@ -186,6 +188,13 @@ export async function startHttpServer(
       version: VERSION,
       transport: "http",
       oauth: true,
+    });
+  });
+  app.get("/readyz", async (_req, res) => {
+    const storeOk = await oauthStore.ping();
+    res.status(storeOk ? 200 : 503).json({
+      status: storeOk ? "ok" : "unavailable",
+      store: oauthStore.kind,
     });
   });
   // Compatibilidad con el healthcheck Docker previo

@@ -298,6 +298,18 @@ export class WibiOAuthProvider implements OAuthServerProvider {
    * ya haya vencido. También refresca las copias embebidas que todavía existan.
    */
   async updateSession(sessionId: string, session: WibiSession): Promise<void> {
+    const current = await this.store.getSession(sessionId);
+    if (
+      current &&
+      typeof session.tokenGeneration === "number" &&
+      typeof current.tokenGeneration === "number" &&
+      session.tokenGeneration < current.tokenGeneration
+    ) {
+      logSessionEvent(sessionId, "persist", "conflict", {
+        generation: session.tokenGeneration,
+      });
+      return;
+    }
     const expiresAt = await this.store.getSessionExpiresAt(sessionId);
     const ttlMs = expiresAt && expiresAt > Date.now()
       ? expiresAt - Date.now()
@@ -310,6 +322,14 @@ export class WibiOAuthProvider implements OAuthServerProvider {
   async revokeSession(sessionId: string): Promise<void> {
     await this.store.revokeSession(sessionId);
     logSessionEvent(sessionId, "invalidate", "store");
+  }
+
+  async savePendingRefresh(
+    sessionId: string,
+    operationId: string,
+    generation: number
+  ): Promise<void> {
+    await this.store.savePendingRefresh(sessionId, operationId, generation);
   }
 
   private async resolveSession(sessionId: string, fallback?: WibiSession): Promise<WibiSession> {

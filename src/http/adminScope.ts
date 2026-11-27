@@ -56,6 +56,9 @@ export function createAdminScope(input: {
       session.wibiToken = switched.session.wibiToken;
       session.refreshToken = switched.session.refreshToken;
       session.tokenExpiryMs = switched.session.tokenExpiryMs;
+      if (switched.session.tokenGeneration !== undefined) {
+        session.tokenGeneration = switched.session.tokenGeneration;
+      }
 
       await persist(session);
       client.setSession({

@@ -19,7 +19,34 @@ export function isWibiSessionExpired(error: unknown): boolean {
   );
 }
 
-/** Rechazo definitivo de /auth/refresh. Un timeout o un corte de red no entra acá. */
+export type RefreshErrorCode =
+  | "refresh_rejected"
+  | "refresh_conflict"
+  | "refresh_unavailable"
+  | "rate_limited"
+  | "refresh_not_found";
+
+export function isDefinitiveRefresh(result: {
+  errorCode?: string;
+  definitive?: boolean;
+  transient?: boolean;
+  message: string;
+}): boolean {
+  if (result.errorCode === "refresh_rejected") return true;
+  if (
+    result.errorCode === "refresh_conflict" ||
+    result.errorCode === "rate_limited" ||
+    result.errorCode === "refresh_unavailable" ||
+    result.errorCode === "refresh_not_found"
+  ) {
+    return false;
+  }
+  if (result.transient) return false;
+  if (result.definitive === true) return true;
+  return isInvalidRefreshMessage(result.message);
+}
+
+/** Rechazo definitivo de /auth/refresh cuando la API vieja no manda error_code. */
 export function isInvalidRefreshMessage(message: string): boolean {
   return /refresh token inv[aá]lido|refresh token expirado|inv[aá]lido o expirado/i.test(message);
 }

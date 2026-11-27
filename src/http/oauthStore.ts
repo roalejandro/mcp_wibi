@@ -62,6 +62,8 @@ export interface OAuthTokenStore {
   touchSession(sessionId: string, ttlMs: number): Promise<boolean>;
   deleteSession(sessionId: string): Promise<void>;
   revokeSession(sessionId: string): Promise<void>;
+  savePendingRefresh(sessionId: string, operationId: string, generation: number): Promise<void>;
+  ping(): Promise<boolean>;
 
   connect(): Promise<void>;
   close(): Promise<void>;
@@ -89,6 +91,11 @@ function sessionAccessKey(sessionId: string): string {
 function sessionRefreshKey(sessionId: string): string {
   return `${PREFIX}:session:${sessionId}:refresh`;
 }
+function pendingKey(sessionId: string): string {
+  return `${PREFIX}:pending:${sessionId}`;
+}
+
+const PENDING_TTL_SEC = 60 * 60 * 48;
 
 interface StoredCanonicalSession {
   session: WibiSession;
@@ -134,6 +141,7 @@ export class MemoryOAuthStore implements OAuthTokenStore {
   private readonly sessions = new Map<string, StoredCanonicalSession>();
   private readonly sessionAccess = new Map<string, Set<string>>();
   private readonly sessionRefresh = new Map<string, Set<string>>();
+  private readonly pending = new Map<string, { operationId: string; generation: number; expiresAt: number }>();
 
   async connect(): Promise<void> {}
   async close(): Promise<void> {}
@@ -283,6 +291,19 @@ export class MemoryOAuthStore implements OAuthTokenStore {
     this.sessionAccess.delete(sessionId);
     this.sessionRefresh.delete(sessionId);
     this.sessions.delete(sessionId);
+    this.pending.delete(sessionId);
+  }
+
+  async savePendingRefresh(
+    sessionId: string,
+    operationId: string,
+    generation: number
+  ): Promise<void> {
+    this.pending.set(sessionId, { operationId, generation, expiresAt: Date.now() + PENDING_TTL_SEC * 1000 });
+  }
+
+  async ping(): Promise<boolean> {
+    return true;
   }
 
   private readSession(sessionId: string): StoredCanonicalSession | undefined {
@@ -498,6 +519,28 @@ export class RedisOAuthStore implements OAuthTokenStore {
       sessionRefreshKey(sessionId),
     ];
     if (keys.length > 0) await this.client.del(keys);
+    await this.client.del(pendingKey(sessionId));
+  }
+
+  async savePendingRefresh(
+    sessionId: string,
+    operationId: string,
+    generation: number
+  ): Promise<void> {
+    await this.client.set(
+      pendingKey(sessionId),
+      JSON.stringify({ operationId, generation }),
+      { EX: PENDING_TTL_SEC }
+    );
+  }
+
+  async ping(): Promise<boolean> {
+    try {
+      const pong = await this.client.ping();
+      return pong === "PONG";
+    } catch {
+      return false;
+    }
   }
 
   private async readSession(sessionId: string): Promise<StoredCanonicalSession | undefined> {
